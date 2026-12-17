@@ -2,36 +2,49 @@
 # -*- coding: utf-8 -*-
 """
 VELISSE AI TRADING BOT
-Uitsluitend PAPER TRADING.
-Geen echte koop- of verkooporders.
+PAPER TRADING ONLY - NO REAL ORDERS
 """
 
+import os
 import time
 import logging
+import threading
+from datetime import datetime, timezone
+
 import ccxt
 import pandas as pd
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
-# INSTELLINGEN
 STARTKAPITAAL = 20.00
 HANDELSKOSTEN = 0.0026
 MUNTEN = ["BTC/EUR", "ETH/EUR"]
-CONTROLE_INTERVAL = 3600  # 1 uur
+CONTROLE_INTERVAL = 3600
 
-# PAPER PORTFOLIO
 saldo = STARTKAPITAAL
 posities = {}
 gerealiseerde_winst = 0.0
+marktgegevens = {}
+laatste_controle = None
+status_lock = threading.Lock()
+bot_thread_gestart = False
 
-# LOGGING
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(message)s"
 )
 
-# Alleen openbare marktgegevens ophalen.
-exchange = ccxt.kraken({
-    "enableRateLimit": True
-})
+exchange = ccxt.kraken({"enableRateLimit": True})
+
+app = FastAPI(title="VELISSE Paper Trading API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["GET"],
+    allow_headers=["*"],
+)
 
 
 def koop(munt, prijs):
@@ -42,7 +55,6 @@ def koop(munt, prijs):
 
     bedrag = saldo / 2
     hoeveelheid = (bedrag * (1 - HANDELSKOSTEN)) / prijs
-
     saldo -= bedrag
 
     posities[munt] = {
@@ -51,10 +63,7 @@ def koop(munt, prijs):
         "inleg": bedrag
     }
 
-    logging.info(
-        "VIRTUEEL GEKOCHT: %s voor €%.2f",
-        munt, bedrag
-    )
+    logging.info("PAPER KOOP: %s voor €%.2f", munt, bedrag)
 
 
 def verkoop(munt, prijs):
@@ -64,60 +73,36 @@ def verkoop(munt, prijs):
         return
 
     positie = posities.pop(munt)
-
-    opbrengst = (
-        positie["hoeveelheid"]
-        * prijs
-        * (1 - HANDELSKOSTEN)
-    )
-
+    opbrengst = positie["hoeveelheid"] * prijs * (1 - HANDELSKOSTEN)
     winst = opbrengst - positie["inleg"]
 
     saldo += opbrengst
     gerealiseerde_winst += winst
 
-    logging.info(
-        "VIRTUEEL VERKOCHT: %s | Resultaat: €%.2f",
-        munt, winst
-    )
+    logging.info("PAPER VERKOOP: %s | Resultaat €%.2f", munt, winst)
 
 
 def analyseer_munt(munt):
-    candles = exchange.fetch_ohlcv(
-        munt,
-        timeframe="1h",
-        limit=250
-    )
+    candles = exchange.fetch_ohlcv(munt, timeframe="1h", limit=250)
 
     df = pd.DataFrame(
         candles,
-        columns=[
-            "tijd", "open", "high",
-            "low", "close", "volume"
-        ]
+        columns=["tijd", "open", "high", "low", "close", "volume"]
     )
 
     if len(df) < 201:
         logging.warning("Onvoldoende gegevens voor %s", munt)
         return
 
-    df["EMA50"] = df["close"].ewm(
-        span=50, adjust=False
-    ).mean()
-
-    df["EMA200"] = df["close"].ewm(
-        span=200, adjust=False
-    ).mean()
+    df["EMA50"] = df["close"].ewm(span=50, adjust=False).mean()
+    df["EMA200"] = df["close"].ewm(span=200, adjust=False).mean()
 
     delta = df["close"].diff()
-
     winst = delta.clip(lower=0).rolling(14).mean()
     verlies = (-delta.clip(upper=0)).rolling(14).mean()
-
     rs = winst / verlies
     df["RSI"] = 100 - (100 / (1 + rs))
 
-    # Laatste volledig gesloten candle
     laatste = df.iloc[-2]
 
     prijs = float(laatste["close"])
@@ -126,45 +111,73 @@ def analyseer_munt(munt):
     rsi = float(laatste["RSI"])
 
     if pd.isna(rsi):
-        logging.warning("RSI niet beschikbaar voor %s", munt)
         return
 
     if ema50 > ema200 and 40 <= rsi <= 65:
         signaal = "KOOP"
-
     elif ema50 < ema200 or rsi > 75:
         signaal = "VERKOOP"
-
     else:
         signaal = "GEEN HANDEL"
 
+    with status_lock:
+        marktgegevens[munt] = {
+            "prijs": prijs,
+            "ema50": ema50,
+            "ema200": ema200,
+            "rsi": rsi,
+            "signaal": signaal
+        }
+
+        if signaal == "KOOP":
+            koop(munt, prijs)
+        elif signaal == "VERKOOP":
+            verkoop(munt, prijs)
+
     logging.info(
-        "%s | Prijs €%.2f | EMA50 %.2f | EMA200 %.2f | RSI %.2f | %s",
-        munt, prijs, ema50, ema200, rsi, signaal
+        "%s | €%.2f | RSI %.2f | %s",
+        munt, prijs, rsi, signaal
     )
 
-    if signaal == "KOOP":
-        koop(munt, prijs)
 
-    elif signaal == "VERKOOP":
-        verkoop(munt, prijs)
+def portfolio_status():
+    with status_lock:
+        posities_data = {}
+        marktwaarde = 0.0
 
+        for munt, positie in posities.items():
+            prijs = marktgegevens.get(munt, {}).get(
+                "prijs", positie["aankoopprijs"]
+            )
+            waarde = positie["hoeveelheid"] * prijs
+            marktwaarde += waarde
 
-def toon_portfolio():
-    logging.info("-----------------------------")
-    logging.info("VELISSE PAPER PORTFOLIO")
-    logging.info("Startkapitaal: €%.2f", STARTKAPITAAL)
-    logging.info("Beschikbaar saldo: €%.2f", saldo)
-    logging.info("Gerealiseerde winst: €%.2f", gerealiseerde_winst)
-    logging.info("Open posities: %s", list(posities.keys()))
-    logging.info("Echte handel: UIT")
-    logging.info("-----------------------------")
+            posities_data[munt] = {
+                **positie,
+                "huidige_prijs": prijs,
+                "waarde": waarde,
+                "ongerealiseerde_winst": waarde - positie["inleg"]
+            }
+
+        return {
+            "bot": "VELISSE AI TRADING BOT",
+            "modus": "PAPER TRADING",
+            "echte_transacties": False,
+            "startkapitaal": STARTKAPITAAL,
+            "saldo": saldo,
+            "gerealiseerde_winst": gerealiseerde_winst,
+            "open_posities": posities_data,
+            "marktgegevens": dict(marktgegevens),
+            "totale_portfoliowaarde": saldo + marktwaarde,
+            "laatste_controle": laatste_controle
+        }
 
 
 def hoofdprogramma():
-    logging.info("VELISSE AI TRADING BOT GESTART")
-    logging.info("Modus: PAPER TRADING")
-    logging.info("Echte transacties: UIT")
+    global laatste_controle
+
+    logging.info("VELISSE BOT GESTART - PAPER TRADING")
+    logging.info("ECHTE TRANSACTIES: UIT")
 
     while True:
         logging.info("Nieuwe controle gestart.")
@@ -172,18 +185,36 @@ def hoofdprogramma():
         for munt in MUNTEN:
             try:
                 analyseer_munt(munt)
-
             except Exception:
-                logging.exception(
-                    "Fout bij analyse van %s", munt
-                )
+                logging.exception("Fout bij analyse van %s", munt)
 
-        toon_portfolio()
+        with status_lock:
+            laatste_controle = datetime.now(timezone.utc).isoformat()
 
-        logging.info("Volgende controle over 1 uur.")
-
+        logging.info("Portfolio: %s", portfolio_status())
         time.sleep(CONTROLE_INTERVAL)
 
 
-if __name__ == "__main__":
-    hoofdprogramma()
+@app.on_event("startup")
+def start_bot():
+    global bot_thread_gestart
+
+    if not bot_thread_gestart:
+        thread = threading.Thread(target=hoofdprogramma, daemon=True)
+        thread.start()
+        bot_thread_gestart = True
+
+
+@app.get("/")
+def home():
+    return {
+        "status": "online",
+        "bot": "VELISSE",
+        "modus": "PAPER TRADING",
+        "echte_transacties": False
+    }
+
+
+@app.get("/api/status")
+def api_status():
+    return portfolio_status()
