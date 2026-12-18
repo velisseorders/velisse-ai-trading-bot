@@ -1,220 +1,344 @@
 
-# -*- coding: utf-8 -*-
-"""
-VELISSE AI TRADING BOT
-PAPER TRADING ONLY - NO REAL ORDERS
-"""
-
-import os
-import time
-import logging
-import threading
-from datetime import datetime, timezone
-
 import ccxt
 import pandas as pd
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+import time
+import json
+import os
+import logging
+from datetime import datetime, timezone
 
-STARTKAPITAAL = 20.00
-HANDELSKOSTEN = 0.0026
-MUNTEN = ["BTC/EUR", "ETH/EUR"]
-CONTROLE_INTERVAL = 3600
+# ==========================================
+# VELISSE AI TRADING BOT
+# ACTIVE PAPER TRADING - NO REAL ORDERS
+# ==========================================
 
-saldo = STARTKAPITAAL
-posities = {}
-gerealiseerde_winst = 0.0
-marktgegevens = {}
-laatste_controle = None
-status_lock = threading.Lock()
-bot_thread_gestart = False
+START_BALANCE = 20.00
+FEE_RATE = 0.0026
+
+SYMBOLS = ["BTC/EUR", "ETH/EUR"]
+
+TIMEFRAME = "1m"
+CHECK_INTERVAL = 60
+
+MAX_POSITIONS = 2
+POSITION_SIZE = 0.45
+
+STOP_LOSS = 0.010
+TAKE_PROFIT = 0.015
+COOLDOWN_SECONDS = 300
+
+STATE_FILE = "paper_state.json"
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(message)s"
 )
 
-exchange = ccxt.kraken({"enableRateLimit": True})
+exchange = ccxt.kraken({
+    "enableRateLimit": True
+})
 
-app = FastAPI(title="VELISSE Paper Trading API")
+# ==========================================
+# PAPER PORTFOLIO
+# ==========================================
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["GET"],
-    allow_headers=["*"],
-)
-
-
-def koop(munt, prijs):
-    global saldo
-
-    if munt in posities or saldo < 1:
-        return
-
-    bedrag = saldo / 2
-    hoeveelheid = (bedrag * (1 - HANDELSKOSTEN)) / prijs
-    saldo -= bedrag
-
-    posities[munt] = {
-        "hoeveelheid": hoeveelheid,
-        "aankoopprijs": prijs,
-        "inleg": bedrag
+def new_state():
+    return {
+        "cash": START_BALANCE,
+        "positions": {},
+        "realized_pnl": 0.0,
+        "last_trade": {},
+        "last_candle": {},
+        "trades": 0
     }
 
-    logging.info("PAPER KOOP: %s voor €%.2f", munt, bedrag)
+
+def load_state():
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r") as f:
+                state = json.load(f)
+            logging.info("Bestaand paper portfolio geladen.")
+            return state
+        except Exception as e:
+            logging.error(f"State laden mislukt: {e}")
+
+    logging.info("Nieuw paper portfolio gestart.")
+    return new_state()
 
 
-def verkoop(munt, prijs):
-    global saldo, gerealiseerde_winst
-
-    if munt not in posities:
-        return
-
-    positie = posities.pop(munt)
-    opbrengst = positie["hoeveelheid"] * prijs * (1 - HANDELSKOSTEN)
-    winst = opbrengst - positie["inleg"]
-
-    saldo += opbrengst
-    gerealiseerde_winst += winst
-
-    logging.info("PAPER VERKOOP: %s | Resultaat €%.2f", munt, winst)
+state = load_state()
 
 
-def analyseer_munt(munt):
-    candles = exchange.fetch_ohlcv(munt, timeframe="1h", limit=250)
+def save_state():
+    temp_file = STATE_FILE + ".tmp"
+
+    with open(temp_file, "w") as f:
+        json.dump(state, f, indent=4)
+
+    os.replace(temp_file, STATE_FILE)
+
+
+# ==========================================
+# INDICATORS
+# ==========================================
+
+def get_market_data(symbol):
+    candles = exchange.fetch_ohlcv(
+        symbol,
+        timeframe=TIMEFRAME,
+        limit=100
+    )
 
     df = pd.DataFrame(
         candles,
-        columns=["tijd", "open", "high", "low", "close", "volume"]
+        columns=[
+            "timestamp", "open", "high",
+            "low", "close", "volume"
+        ]
     )
 
-    if len(df) < 201:
-        logging.warning("Onvoldoende gegevens voor %s", munt)
-        return
+    # Gebruik alleen volledig gesloten candles
+    df = df.iloc[:-1].copy()
 
-    df["EMA50"] = df["close"].ewm(span=50, adjust=False).mean()
-    df["EMA200"] = df["close"].ewm(span=200, adjust=False).mean()
+    df["ema9"] = df["close"].ewm(
+        span=9, adjust=False
+    ).mean()
+
+    df["ema21"] = df["close"].ewm(
+        span=21, adjust=False
+    ).mean()
 
     delta = df["close"].diff()
-    winst = delta.clip(lower=0).rolling(14).mean()
-    verlies = (-delta.clip(upper=0)).rolling(14).mean()
-    rs = winst / verlies
-    df["RSI"] = 100 - (100 / (1 + rs))
 
-    laatste = df.iloc[-2]
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
 
-    prijs = float(laatste["close"])
-    ema50 = float(laatste["EMA50"])
-    ema200 = float(laatste["EMA200"])
-    rsi = float(laatste["RSI"])
+    avg_gain = gain.ewm(
+        alpha=1/14, adjust=False
+    ).mean()
+
+    avg_loss = loss.ewm(
+        alpha=1/14, adjust=False
+    ).mean()
+
+    rs = avg_gain / avg_loss.replace(0, 1e-10)
+
+    df["rsi"] = 100 - (100 / (1 + rs))
+
+    return df
+
+
+# ==========================================
+# PORTFOLIO
+# ==========================================
+
+def portfolio_value():
+    total = state["cash"]
+
+    for symbol, position in state["positions"].items():
+        try:
+            price = exchange.fetch_ticker(symbol)["last"]
+            total += position["quantity"] * price
+        except Exception:
+            total += position["quantity"] * position["entry_price"]
+
+    return total
+
+
+def show_portfolio():
+    value = portfolio_value()
+    pnl = value - START_BALANCE
+    percentage = (pnl / START_BALANCE) * 100
+
+    logging.info(
+        f"PORTFOLIO | Cash: €{state['cash']:.2f} | "
+        f"Waarde: €{value:.2f} | "
+        f"Winst/verlies: €{pnl:.2f} ({percentage:.2f}%) | "
+        f"Transacties: {state['trades']}"
+    )
+
+
+# ==========================================
+# BUY
+# ==========================================
+
+def paper_buy(symbol, price):
+    if symbol in state["positions"]:
+        return
+
+    if len(state["positions"]) >= MAX_POSITIONS:
+        return
+
+    last_trade = state["last_trade"].get(symbol, 0)
+
+    if time.time() - last_trade < COOLDOWN_SECONDS:
+        return
+
+    investment = state["cash"] * POSITION_SIZE
+
+    if investment < 2:
+        return
+
+    fee = investment * FEE_RATE
+    quantity = (investment - fee) / price
+
+    state["cash"] -= investment
+
+    state["positions"][symbol] = {
+        "entry_price": price,
+        "quantity": quantity,
+        "cost": investment,
+        "opened": datetime.now(timezone.utc).isoformat()
+    }
+
+    state["last_trade"][symbol] = time.time()
+    state["trades"] += 1
+
+    logging.info(
+        f"PAPER BUY | {symbol} | "
+        f"Prijs: €{price:.2f} | "
+        f"Investering: €{investment:.2f}"
+    )
+
+    save_state()
+
+
+# ==========================================
+# SELL
+# ==========================================
+
+def paper_sell(symbol, price, reason):
+    position = state["positions"].get(symbol)
+
+    if not position:
+        return
+
+    quantity = position["quantity"]
+
+    proceeds = quantity * price
+    fee = proceeds * FEE_RATE
+    net_proceeds = proceeds - fee
+
+    pnl = net_proceeds - position["cost"]
+
+    state["cash"] += net_proceeds
+    state["realized_pnl"] += pnl
+
+    del state["positions"][symbol]
+
+    state["last_trade"][symbol] = time.time()
+    state["trades"] += 1
+
+    logging.info(
+        f"PAPER SELL | {symbol} | "
+        f"Prijs: €{price:.2f} | "
+        f"Resultaat: €{pnl:.4f} | "
+        f"Reden: {reason}"
+    )
+
+    save_state()
+
+
+# ==========================================
+# TRADING STRATEGY
+# ==========================================
+
+def analyze_symbol(symbol):
+    df = get_market_data(symbol)
+
+    if len(df) < 30:
+        return
+
+    current = df.iloc[-1]
+
+    price = exchange.fetch_ticker(symbol)["last"]
+
+    ema9 = current["ema9"]
+    ema21 = current["ema21"]
+    rsi = current["rsi"]
 
     if pd.isna(rsi):
         return
 
-    if ema50 > ema200 and 40 <= rsi <= 65:
-        signaal = "KOOP"
-    elif ema50 < ema200 or rsi > 75:
-        signaal = "VERKOOP"
-    else:
-        signaal = "GEEN HANDEL"
-
-    with status_lock:
-        marktgegevens[munt] = {
-            "prijs": prijs,
-            "ema50": ema50,
-            "ema200": ema200,
-            "rsi": rsi,
-            "signaal": signaal
-        }
-
-        if signaal == "KOOP":
-            koop(munt, prijs)
-        elif signaal == "VERKOOP":
-            verkoop(munt, prijs)
-
     logging.info(
-        "%s | €%.2f | RSI %.2f | %s",
-        munt, prijs, rsi, signaal
+        f"MARKET | {symbol} | "
+        f"Prijs €{price:.2f} | "
+        f"EMA9 {ema9:.2f} | "
+        f"EMA21 {ema21:.2f} | "
+        f"RSI {rsi:.1f}"
     )
 
+    position = state["positions"].get(symbol)
 
-def portfolio_status():
-    with status_lock:
-        posities_data = {}
-        marktwaarde = 0.0
+    # Automatisch verkopen
+    if position:
+        entry = position["entry_price"]
 
-        for munt, positie in posities.items():
-            prijs = marktgegevens.get(munt, {}).get(
-                "prijs", positie["aankoopprijs"]
-            )
-            waarde = positie["hoeveelheid"] * prijs
-            marktwaarde += waarde
+        if price <= entry * (1 - STOP_LOSS):
+            paper_sell(symbol, price, "STOP LOSS")
+            return
 
-            posities_data[munt] = {
-                **positie,
-                "huidige_prijs": prijs,
-                "waarde": waarde,
-                "ongerealiseerde_winst": waarde - positie["inleg"]
-            }
+        if price >= entry * (1 + TAKE_PROFIT):
+            paper_sell(symbol, price, "TAKE PROFIT")
+            return
 
-        return {
-            "bot": "VELISSE AI TRADING BOT",
-            "modus": "PAPER TRADING",
-            "echte_transacties": False,
-            "startkapitaal": STARTKAPITAAL,
-            "saldo": saldo,
-            "gerealiseerde_winst": gerealiseerde_winst,
-            "open_posities": posities_data,
-            "marktgegevens": dict(marktgegevens),
-            "totale_portfoliowaarde": saldo + marktwaarde,
-            "laatste_controle": laatste_controle
-        }
+        if ema9 < ema21 or rsi < 38:
+            paper_sell(symbol, price, "BEARISH SIGNAL")
+            return
+
+    # Verwerk iedere gesloten candle slechts eenmaal
+    candle_id = int(current["timestamp"])
+
+    if state["last_candle"].get(symbol) == candle_id:
+        return
+
+    state["last_candle"][symbol] = candle_id
+    save_state()
+
+    # Actievere koopstrategie
+    buy_signal = (
+        ema9 > ema21
+        and 48 <= rsi <= 68
+        and current["close"] > ema9
+    )
+
+    if not position and buy_signal:
+        paper_buy(symbol, price)
 
 
-def hoofdprogramma():
-    global laatste_controle
+# ==========================================
+# MAIN LOOP
+# ==========================================
 
-    logging.info("VELISSE BOT GESTART - PAPER TRADING")
-    logging.info("ECHTE TRANSACTIES: UIT")
+def main():
+    logging.info("====================================")
+    logging.info("VELISSE ACTIVE TRADING BOT STARTED")
+    logging.info("MODE: PAPER TRADING")
+    logging.info("REAL ORDERS: DISABLED")
+    logging.info("MARKET CHECK: EVERY 60 SECONDS")
+    logging.info("====================================")
 
     while True:
-        logging.info("Nieuwe controle gestart.")
+        try:
+            for symbol in SYMBOLS:
+                try:
+                    analyze_symbol(symbol)
+                except Exception as e:
+                    logging.error(
+                        f"Fout bij {symbol}: {e}"
+                    )
 
-        for munt in MUNTEN:
-            try:
-                analyseer_munt(munt)
-            except Exception:
-                logging.exception("Fout bij analyse van %s", munt)
+                time.sleep(2)
 
-        with status_lock:
-            laatste_controle = datetime.now(timezone.utc).isoformat()
+            show_portfolio()
+            save_state()
 
-        logging.info("Portfolio: %s", portfolio_status())
-        time.sleep(CONTROLE_INTERVAL)
+        except Exception as e:
+            logging.error(f"Hoofdfout: {e}")
 
-
-@app.on_event("startup")
-def start_bot():
-    global bot_thread_gestart
-
-    if not bot_thread_gestart:
-        thread = threading.Thread(target=hoofdprogramma, daemon=True)
-        thread.start()
-        bot_thread_gestart = True
+        time.sleep(CHECK_INTERVAL)
 
 
-@app.get("/")
-def home():
-    return {
-        "status": "online",
-        "bot": "VELISSE",
-        "modus": "PAPER TRADING",
-        "echte_transacties": False
-    }
-
-
-@app.get("/api/status")
-def api_status():
-    return portfolio_status()
+if __name__ == "__main__":
+    main()
