@@ -5,6 +5,8 @@ import time
 import json
 import os
 import logging
+import urllib.request
+import urllib.parse
 from datetime import datetime, timezone
 
 # ==========================================
@@ -50,7 +52,8 @@ def new_state():
         "realized_pnl": 0.0,
         "trades": 0,
         "last_trade": {},
-        "last_candle": {}
+        "last_candle": {},
+        "profit_10_notified": False
     }
 
 
@@ -58,7 +61,11 @@ def load_state():
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE, "r") as f:
-                return json.load(f)
+                saved_state = json.load(f)
+
+            saved_state.setdefault("profit_10_notified", False)
+            return saved_state
+
         except Exception as e:
             logging.error(f"State error: {e}")
 
@@ -76,6 +83,43 @@ def save_state():
         json.dump(state, f, indent=4)
 
     os.replace(temp, STATE_FILE)
+
+
+# ==========================================
+# TELEGRAM NOTIFICATIONS
+# ==========================================
+
+def send_telegram(message):
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+
+    if not token or not chat_id:
+        logging.error("Telegram gegevens ontbreken in Render")
+        return False
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+
+    data = urllib.parse.urlencode({
+        "chat_id": chat_id,
+        "text": message
+    }).encode()
+
+    try:
+        request = urllib.request.Request(url, data=data)
+
+        with urllib.request.urlopen(request, timeout=10) as response:
+            result = json.loads(response.read().decode())
+
+        if result.get("ok"):
+            logging.info("Telegram melding succesvol verstuurd")
+            return True
+
+        logging.error("Telegram API heeft de melding geweigerd")
+        return False
+
+    except Exception:
+        logging.exception("Telegram melding mislukt")
+        return False
 
 
 # ==========================================
@@ -97,7 +141,6 @@ def market_data(symbol):
         ]
     )
 
-    # Alleen gesloten candles gebruiken
     df = df.iloc[:-1].copy()
 
     df["ema9"] = df["close"].ewm(
@@ -246,7 +289,6 @@ def analyze(symbol):
         f"RSI {rsi:.1f}"
     )
 
-    # Verkoopcontrole
     if position:
 
         entry = position["entry_price"]
@@ -263,7 +305,6 @@ def analyze(symbol):
             paper_sell(symbol, price, "BEARISH SIGNAL")
             return
 
-    # Elke gesloten candle slechts eenmaal beoordelen
     candle = int(current["timestamp"])
 
     if state["last_candle"].get(symbol) == candle:
@@ -272,7 +313,6 @@ def analyze(symbol):
     state["last_candle"][symbol] = candle
     save_state()
 
-    # Koopstrategie
     buy_signal = (
         ema9 > ema21
         and 48 <= rsi <= 68
@@ -284,7 +324,7 @@ def analyze(symbol):
 
 
 # ==========================================
-# PORTFOLIO REPORT
+# PORTFOLIO REPORT + €10 ALERT
 # ==========================================
 
 def report():
@@ -295,6 +335,9 @@ def report():
 
         ticker = exchange.fetch_ticker(symbol)
         price = ticker["last"]
+
+        if price is None:
+            raise ValueError(f"Geen marktprijs beschikbaar voor {symbol}")
 
         total += position["quantity"] * price
 
@@ -308,6 +351,20 @@ def report():
         f"Transacties {state['trades']}"
     )
 
+    if pnl >= 10 and not state["profit_10_notified"]:
+
+        message = (
+            "🎉 VÉLISSE TRADING ALERT!\n\n"
+            "Je portfolio heeft €10 winst bereikt!\n"
+            f"Totale winst: €{pnl:.2f}\n"
+            f"Totale waarde: €{total:.2f}\n\n"
+            "Dit is PAPER TRADING, geen echte winst."
+        )
+
+        if send_telegram(message):
+            state["profit_10_notified"] = True
+            save_state()
+
 
 # ==========================================
 # MAIN
@@ -320,6 +377,7 @@ def main():
     logging.info("MODE: PAPER TRADING")
     logging.info("REAL ORDERS: DISABLED")
     logging.info("MARKET CHECK: 60 SECONDS")
+    logging.info("TELEGRAM ALERT: €10 PROFIT")
     logging.info("================================")
 
     while True:
